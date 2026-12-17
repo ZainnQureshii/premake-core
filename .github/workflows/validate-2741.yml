@@ -1,0 +1,128 @@
+# Validation only, for premake/premake-core PR #2838 (issue #2741).
+# Lives on a test branch with no Premake source; never merged anywhere.
+# Builds premake at the PR base and the PR head, generates one small vs2019 and
+# vs2022 project per toolset, runs a real MSBuild build, and compares the results.
+name: validate-2741
+
+on:
+  push:
+    branches: ['validate-2741-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-premake:
+    name: build premake (${{ matrix.rev }})
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rev: base
+            repo: premake/premake-core
+            sha: 001b323c67798a771da2155ef08bb559e7a71c47
+          - rev: head
+            repo: ZainnQureshii/premake-core
+            sha: a9d84e091c48f949dce02230bababe87e126ded2
+    steps:
+      - name: Checkout premake ${{ matrix.rev }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.sha }}
+          path: premake-src
+
+      - name: Show the revision and the includePath code in use
+        shell: pwsh
+        working-directory: premake-src
+        run: |
+          $sha = git rev-parse HEAD
+          "checked out: $sha"
+          if ($sha -ne '${{ matrix.sha }}') { throw "wrong revision: $sha" }
+          Select-String -Path modules\vstudio\vs2010_vcxproj.lua -Pattern '_ACTION < "vs2019" or|_ACTION < "vs2019" then' -Context 4,4
+
+      - name: Bootstrap premake (vs2022, x64, release)
+        shell: cmd
+        working-directory: premake-src
+        env:
+          PLATFORM: x64
+          CONFIG: release
+        run: Bootstrap.bat vs2022
+
+      - name: Show premake version
+        shell: cmd
+        working-directory: premake-src
+        run: bin\release\premake5.exe --version
+
+      - name: Upload premake5.exe
+        uses: actions/upload-artifact@v7
+        with:
+          name: premake5-${{ matrix.rev }}
+          path: premake-src/bin/release/premake5.exe
+          if-no-files-found: error
+
+  msbuild:
+    name: msbuild (${{ matrix.toolset }})
+    needs: build-premake
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # v141 and v141_xp are older than v142 (the PR changes these);
+        # v142 is the cutoff and v143 the default; the PR must not change either.
+        toolset: [v141, v141_xp, v142, v143]
+    steps:
+      - name: Checkout the test project
+        uses: actions/checkout@v7
+
+      - name: Download both premake builds
+        uses: actions/download-artifact@v8
+        with:
+          pattern: premake5-*
+          path: premake-bin
+
+      - name: Install the toolset under test (the image list already has v142)
+        if: matrix.toolset != 'v143'
+        shell: pwsh
+        run: |
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer"
+          $vs = & "$installer\vswhere.exe" -latest -property installationPath
+          "Visual Studio: $vs"
+          $components = switch ('${{ matrix.toolset }}') {
+            'v141'    { @('Microsoft.VisualStudio.Component.VC.v141.x86.x64') }
+            'v141_xp' { @('Microsoft.VisualStudio.Component.VC.v141.x86.x64', 'Microsoft.VisualStudio.Component.WinXP') }
+            'v142'    { @('Microsoft.VisualStudio.ComponentGroup.VC.Tools.142.x86.x64') }
+          }
+          $vsArgs = @('modify', '--installPath', "`"$vs`"", '--quiet', '--norestart', '--nocache')
+          foreach ($c in $components) { $vsArgs += @('--add', $c) }
+          "vs_installer $($vsArgs -join ' ')"
+          $p = Start-Process -FilePath "$installer\vs_installer.exe" -ArgumentList $vsArgs -Wait -PassThru
+          "vs_installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "vs_installer failed" }
+
+      - name: List installed MSVC tool versions and platform toolsets
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          "MSVC tool folders:"
+          Get-ChildItem "$vs\VC\Tools\MSVC" | ForEach-Object { "  $($_.Name)" }
+          "Win32 platform toolsets known to MSBuild:"
+          Get-ChildItem "$vs\MSBuild\Microsoft\VC" -Directory | ForEach-Object {
+            $p = Join-Path $_.FullName 'Platforms\Win32\PlatformToolsets'
+            if (Test-Path $p) { Get-ChildItem $p -Directory | ForEach-Object { "  $($_.Parent.Parent.Parent.Parent.Name)\$($_.Name)" } }
+          }
+
+      - name: Generate, inspect and build with base and head
+        shell: pwsh
+        run: ./test/run-case.ps1 -Toolset '${{ matrix.toolset }}' -PremakeDir premake-bin -OutDir results
+
+      - name: Upload results and build logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.toolset }}
+          path: results/
